@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     access_token_expire_minutes: PositiveInt = 30
     redis_url: str = "redis://localhost:6379/0"
     openai_api_key: SecretStr | None = None
+    openai_model: str = "gpt-4o-mini"
     upload_dir: Path = Path("uploads")
 
 
