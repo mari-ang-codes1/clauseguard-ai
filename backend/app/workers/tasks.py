@@ -3,7 +3,7 @@ from pathlib import Path
 from celery import Task
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
-from sqlalchemy import select, update
+from sqlalchemy import update
 
 from app.core.database import SessionLocal
 from app.models import Contract, ContractStatus
@@ -33,32 +33,38 @@ def extract_pdf_text(file_path: str | None) -> str:
     return text
 
 
-def _finish_contract(contract_id: int, **values: object) -> None:
+def _finish_contract(contract_id: int, file_path: str | None, **values: object) -> None:
     with SessionLocal.begin() as session:
         session.execute(
             update(Contract)
             .where(
-                Contract.id == contract_id, Contract.status == ContractStatus.PROCESSING
+                Contract.id == contract_id,
+                Contract.file_path == file_path,
+                Contract.status == ContractStatus.PROCESSING,
             )
             .values(**values)
         )
 
 
 @celery_app.task(bind=True, name="contracts.process", max_retries=3, ignore_result=True)
-def process_contract(self: Task, contract_id: int) -> None:
+def process_contract(
+    self: Task, contract_id: int, *, expected_file_path: str | None = None
+) -> None:
+    filters = [Contract.id == contract_id, Contract.status.in_(ACTIVE_STATUSES)]
+    if expected_file_path is not None:
+        filters.append(Contract.file_path == expected_file_path)
+
     # Release the database transaction before extracting text or calling OpenAI.
     with SessionLocal.begin() as session:
-        claimed_id = session.scalar(
+        claimed = session.execute(
             update(Contract)
-            .where(Contract.id == contract_id, Contract.status.in_(ACTIVE_STATUSES))
+            .where(*filters)
             .values(status=ContractStatus.PROCESSING, error_message=None)
-            .returning(Contract.id)
-        )
-        if claimed_id is None:
+            .returning(Contract.file_path)
+        ).one_or_none()
+        if claimed is None:
             return
-        file_path = session.scalar(
-            select(Contract.file_path).where(Contract.id == claimed_id)
-        )
+        file_path = claimed.file_path
 
     try:
         audit = AIAnalyzer().analyze(extract_pdf_text(file_path))
@@ -69,12 +75,13 @@ def process_contract(self: Task, contract_id: int) -> None:
         ):
             raise self.retry(countdown=5 * 2**self.request.retries) from None
         _finish_contract(
-            contract_id, status=ContractStatus.FAILED, error_message=str(exc)
+            contract_id, file_path, status=ContractStatus.FAILED, error_message=str(exc)
         )
         return
 
     _finish_contract(
         contract_id,
+        file_path,
         status=ContractStatus.COMPLETED,
         health_score=audit.health_score,
         risk_level=audit.risk_level,

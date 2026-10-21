@@ -17,6 +17,7 @@ dependencies = [
     "openai>=1.82",
     "pydantic>=2.7,<3",
     "pydantic-settings>=2.3,<3",
+    "email-validator>=2",
     "pypdf>=5",
     "reportlab>=4",
     "pyjwt>=2.10,<3",
@@ -26,7 +27,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.9"]
+dev = ["httpx>=0.28", "pytest>=8", "ruff>=0.9"]
 
 [tool.setuptools.packages.find]
 include = ["app", "app.*"]
