@@ -2,15 +2,18 @@ from datetime import date
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import httpx
 import pytest
+from openai import APIConnectionError, APIStatusError
 from pydantic import ValidationError
+from pypdf import PdfWriter
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.core.database import Base
 from app.models import Contract, ContractStatus, RiskLevel, User
 from app.schemas.audit import ContractAudit
-from app.services.ai_analyzer import AIAnalyzer, RetryableAuditError
+from app.services.ai_analyzer import AIAnalyzer, AuditError, RetryableAuditError
 from app.services.demo_generator import generate_demo_pdf
 from app.workers import tasks
 
@@ -76,6 +79,53 @@ def test_analyzer_checks_grounding(audit):
     assert client.responses.parse.call_args.kwargs["store"] is False
     with pytest.raises(RetryableAuditError):
         analyzer.analyze("No fee increases are permitted.")
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [(401, AuditError), (429, RetryableAuditError), (503, RetryableAuditError)],
+)
+def test_analyzer_classifies_openai_http_errors(status, expected):
+    request = httpx.Request("POST", "https://api.openai.example/v1/responses")
+    response = httpx.Response(status, request=request)
+    client = Mock()
+    client.responses.parse.side_effect = APIStatusError(
+        "Provider message with private data", response=response, body=None
+    )
+
+    with pytest.raises(expected) as error:
+        AIAnalyzer(client).analyze("Contract text")
+    assert type(error.value) is expected
+    assert "private data" not in str(error.value)
+
+
+def test_analyzer_classifies_connection_error():
+    client = Mock()
+    client.responses.parse.side_effect = APIConnectionError(
+        request=httpx.Request("POST", "https://api.openai.example/v1/responses")
+    )
+    with pytest.raises(RetryableAuditError, match="connection failed"):
+        AIAnalyzer(client).analyze("Contract text")
+
+
+def test_worker_rejects_pdf_without_text_before_openai(
+    tmp_path, session_factory, openai_client
+):
+    path = tmp_path / "blank.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    writer.write(path)
+    contract_id = create_contract(session_factory, path)
+
+    tasks.process_contract.apply(args=(contract_id,), throw=True).get()
+
+    openai_client.assert_not_called()
+    with session_factory() as session:
+        contract = session.get(Contract, contract_id)
+        assert contract.status == ContractStatus.FAILED
+        assert (
+            contract.error_message == "The contract PDF contains no extractable text."
+        )
 
 
 def test_worker_retries_and_persists_demo(

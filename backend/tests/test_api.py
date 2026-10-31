@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ import app.main as main
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.models import Contract, ContractStatus, RiskLevel
+from app.schemas.audit import ContractAudit
 from app.services import contract_service
 from app.services.demo_generator import generate_demo_pdf
 from app.workers import tasks
@@ -238,3 +240,96 @@ def test_old_job_cannot_claim_reused_contract_id(api):
             session.get(Contract, second["contract_id"]).status
             == ContractStatus.PENDING
         )
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/api/auth/me"),
+        ("POST", "/api/contracts/demo"),
+        ("GET", "/api/contracts"),
+        ("GET", "/api/contracts/1"),
+        ("GET", "/api/contracts/1/report"),
+        ("DELETE", "/api/contracts/1"),
+        ("GET", "/api/dashboard/metrics"),
+    ],
+)
+def test_protected_routes_require_bearer_token(api, method, path):
+    client, _, _, dispatch = api
+    response = client.request(method, path)
+    assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+    dispatch.assert_not_called()
+
+
+def test_oversized_upload_leaves_no_file_or_contract(api, monkeypatch):
+    client, _, uploads, dispatch = api
+    headers = authenticate(client, "owner@example.com")
+    monkeypatch.setattr(contract_service, "MAX_PDF_BYTES", 16)
+    response = client.post(
+        "/api/contracts/upload",
+        headers=headers,
+        files={"file": ("large.pdf", generate_demo_pdf(), "application/pdf")},
+    )
+
+    assert response.status_code == 413
+    assert list(uploads.iterdir()) == []
+    assert client.get("/api/contracts", headers=headers).json()["total"] == 0
+    dispatch.assert_not_called()
+
+
+def test_demo_job_runs_worker_and_exports_only_to_owner(
+    api, openai_client, monkeypatch
+):
+    client, _, _, dispatch = api
+    owner = authenticate(client, "owner@example.com")
+    outsider = authenticate(client, "other@example.com")
+    accepted = client.post("/api/contracts/demo", headers=owner)
+    assert accepted.status_code == 202
+    body = accepted.json()
+    assert body["status"] == "PENDING"
+    args, kwargs = (
+        dispatch.call_args.kwargs["args"],
+        dispatch.call_args.kwargs["kwargs"],
+    )
+    assert args == (body["contract_id"],)
+    assert body["job_id"] == "celery-job"
+
+    audit = ContractAudit(
+        contract_type="SaaS",
+        parties=["Pineglass Metrics LLC", "Mapleridge Workshop Inc."],
+        expiration_date=None,
+        contract_value={"amount": 48_000, "currency": "USD"},
+        health_score=41,
+        risk_level=RiskLevel.HIGH,
+        risky_clauses=[
+            {
+                "title": "Fee changes",
+                "risk_level": "HIGH",
+                "quote": "Provider may increase fees",
+                "impact": "Fees are unpredictable.",
+                "suggested_wording": "Require Customer approval for increases.",
+            }
+        ],
+    )
+    monkeypatch.setattr(get_settings(), "openai_api_key", SecretStr("mock"))
+    sdk = Mock()
+    openai_client.side_effect = None
+    openai_client.return_value = nullcontext(sdk)
+    sdk.responses.parse.return_value = SimpleNamespace(
+        status="completed", output_parsed=audit
+    )
+    tasks.process_contract.apply(args=args, kwargs=kwargs, throw=True).get()
+
+    sdk.responses.parse.assert_called_once()
+    assert "Provider may increase fees" in sdk.responses.parse.call_args.kwargs["input"]
+    assert sdk.responses.parse.call_args.kwargs["text_format"] is ContractAudit
+    url = f"/api/contracts/{body['contract_id']}"
+    detail = client.get(url, headers=owner).json()
+    assert detail["status"] == "COMPLETED"
+    assert detail["audit_data"] == audit.model_dump(mode="json")
+    assert (
+        client.get(url + "/report?format=json", headers=owner).json()["health_score"]
+        == 41
+    )
+    assert client.get(url + "/report?format=json", headers=outsider).status_code == 404
